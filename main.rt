@@ -1,0 +1,135 @@
+// SPDX-License-Identifier: MIT
+#![dialect(Rust)]
+use std::io::{self, Read, Write};
+
+fn emit(out: &mut Vec<u8>, word: u32) {
+    out.extend_from_slice(&word.to_le_bytes());
+}
+
+// Little-endian u32 stream. Each record starts with mode and two word
+// counts. Buffer output so a bad record cannot return a partial batch.
+fn evaluate(data: &[u32], out: &mut Vec<u8>) -> bool {
+    let mut pos = 0usize;
+    while pos < data.len() {
+        if data.len() - pos < 3 { return false; }
+        let op = data[pos];
+        let n = data[pos + 1] as usize;
+        let m = data[pos + 2] as usize;
+        pos += 3;
+        if n + m > data.len() - pos { return false; }
+        let a = &data[pos..pos + n];
+        let b = &data[pos + n..pos + n + m];
+        pos += n + m;
+        if op == 19 {
+            if !kernel::run(a, b, out) { return false; }
+        } else { return false; }
+    }
+    true
+}
+
+fn main() {
+    let mut bytes = Vec::new();
+    io::stdin().take(16777217u64).read_to_end(&mut bytes).unwrap();
+    if bytes.len() > 16777216 || bytes.len() % 4 != 0 { std::process::exit(2); }
+    let mut data = Vec::with_capacity(bytes.len() / 4);
+    for x in bytes.chunks_exact(4) {
+        data.push(u32::from_le_bytes([x[0], x[1], x[2], x[3]]));
+    }
+    let mut out = Vec::new();
+    if !evaluate(&data, &mut out) { std::process::exit(2); }
+    io::stdout().write_all(&out).unwrap();
+}
+
+mod kernel {
+    #![dialect(Rust)]
+
+    mod cost {
+        #![dialect(Rattle)]
+
+        // Local recurrence only. Traversal order and the index calculations
+        // belong to the surrounding Rust dialect and have separate tests.
+        #[total]
+        pub fn best(remove: u32, insert: u32, align: u32) -> u32
+            ensures { remove ≤ insert → remove ≤ align → result ≡ remove }
+            ensures { insert ≤ remove → insert ≤ align → result ≡ insert }
+            ensures { align ≤ remove → align ≤ insert → result ≡ align }
+        {
+            let one = if remove < insert { remove } else { insert };
+            if one < align { one } else { align }
+        }
+    }
+
+    // Each pair of words is a postorder label ID and child count. Vertices
+    // start at one, so the forest ending just before a leaf can have index 0.
+    // A keyroot is the last vertex with its particular leftmost leaf.
+    fn index(words: &[u32]) -> Option<(Vec<usize>, Vec<usize>, usize)> {
+        if words.is_empty() || words.len() > 512 || words.len() % 2 != 0 {
+            return None;
+        }
+        let count = words.len() / 2;
+        let mut left = vec![0usize; count + 1];
+        let mut last = vec![0usize; count + 1];
+        let mut forest = Vec::with_capacity(count);
+        for i in 1..=count {
+            let degree = words[2 * i - 1] as usize;
+            if degree > forest.len() { return None; }
+            let base = forest.len() - degree;
+            let leaf = if degree == 0 { i } else { forest[base] };
+            forest.truncate(base);
+            forest.push(leaf);
+            left[i] = leaf;
+            last[leaf] = i;
+        }
+        if forest.len() != 1 { return None; }
+        let mut roots = Vec::new();
+        let mut work = 0usize;
+        for i in 1..=count {
+            if last[left[i]] == i {
+                roots.push(i);
+                work += i + 1 - left[i];
+            }
+        }
+        Some((left, roots, work))
+    }
+
+    // Ordered tree edit distance via the Zhang-Shasha forest recurrence.
+    // Process keyroots in postorder. Earlier subtrees are then available
+    // whenever the current forest consists of more than one tree.
+    pub fn run(a: &[u32], b: &[u32], out: &mut Vec<u8>) -> bool {
+        let (la, ka, wa) = match index(a) { Some(x) => x, None => return false };
+        let (lb, kb, wb) = match index(b) { Some(x) => x, None => return false };
+        if wa * wb > 33554432 { return false; }
+        let cols = lb.len();
+        let size = la.len() * cols;
+        let mut trees = vec![0u32; size];
+        let mut partial = vec![0u32; size];
+        for &u in &ka {
+            let top = la[u] - 1;
+            for &v in &kb {
+                let start = lb[v] - 1;
+                for j in start..=v {
+                    partial[top * cols + j] = (j - start) as u32;
+                }
+                for i in top + 1..=u {
+                    partial[i * cols + start] = (i - top) as u32;
+                    for j in start + 1..=v {
+                        let k = i * cols + j;
+                        let single = la[i] == top + 1 && lb[j] == start + 1;
+                        let align = if single {
+                            let rename = if a[2 * i - 2] == b[2 * j - 2] { 0 } else { 1 };
+                            partial[k - cols - 1] + rename
+                        } else {
+                            partial[(la[i] - 1) * cols + lb[j] - 1] + trees[k]
+                        };
+                        let d = cost::best(partial[k - cols] + 1, partial[k - 1] + 1, align);
+                        partial[k] = d;
+                        if single { trees[k] = d; }
+                    }
+                }
+            }
+        }
+        crate::emit(out, trees[size - 1]);
+        true
+    }
+}
+
